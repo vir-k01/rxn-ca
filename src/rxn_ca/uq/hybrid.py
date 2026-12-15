@@ -43,6 +43,9 @@ GATE_SD = 0.02
 RESP_TOL = 0.02
 S_WIN = 21
 SG_WIN, SG_ORD = 11, 2
+SWITCH_FRACTION = 0.05   # gate_switches: share of samples that must turn the reaction on
+SWITCH_SCORE = 0.01      # gate_switches: score that counts as on
+SWITCH_PRESENCE = 0.01   # gate_switches: baseline mass fraction each solid reactant needs at that T
 
 
 def _single(recipe: ReactionRecipe, name: str) -> ReactionRecipe:
@@ -87,6 +90,42 @@ def cheap_ensemble(events: Sequence[EventRecord], scores: PerturbedScores, libra
         bl += mass_fractions(v0[0], phases, mv)
     n = len(events)
     return mf / n, bl / n, stress / n, phases
+
+
+def gate_switches(scores: PerturbedScores, library: ReactionLibrary, baseline: np.ndarray, temps: np.ndarray,
+                  phases: Sequence[str], min_fraction: float = SWITCH_FRACTION, min_score: float = SWITCH_SCORE,
+                  presence: float = SWITCH_PRESENCE) -> List[dict]:
+    """Diagnostic: reactions that score 0 unperturbed but that samples turn on while their solid reactants
+    are present in the baselines.
+
+    The baselines never fire such a reaction, so the cheap ensemble cannot reweight it. This is a diagnostic
+    only: benchmarked against 696 brute-force conditions it does not predict hybrid failure (its presence and
+    score thresholds miss the gates that matter), so run_hybrid_uq does not call it. The fix for the gates
+    that do matter is the switch-split correction (rxn_ca.uq.switches), and the runtime failure check is the
+    anchor gap (switches.warn_anchor_gap).
+    baseline: (n_sweeps + 1, P) baseline trace; temps: (n_sweeps,) temperature of each sweep.
+    Returns one dict per reaction: rxn_id, reaction, temps (K) where it switches, fraction (largest share of
+    samples that turn it on).
+    """
+    solid = solid_reactant_lists(library)
+    temps = np.asarray(temps)
+    found = {}
+    for it, T in enumerate(scores.temps):
+        rows = np.where(temps == T)[0] + 1
+        if not len(rows):
+            continue
+        present = dict(zip(phases, baseline[rows].max(0)))
+        for r in np.where(scores.s0[it] == 0)[0]:
+            frac = float((scores.s[:, it, r] > min_score).mean())
+            if frac >= min_fraction and all(present.get(p, 0.0) > presence for p in solid[r]):
+                hit = found.setdefault(int(r), {"rxn_id": int(r), "temps": [], "fraction": 0.0})
+                hit["temps"].append(int(T))
+                hit["fraction"] = max(hit["fraction"], frac)
+    rxns = library.get_rxns_at_temp(library.temps[0])
+    for r, hit in found.items():
+        rx = rxns.get_rxn_by_id(r)
+        hit["reaction"] = " + ".join(rx.reactants) + " -> " + " + ".join(rx.products)
+    return sorted(found.values(), key=lambda h: -h["fraction"])
 
 
 def select_anchors(final_target: np.ndarray, quantiles: Sequence[float] = QUANTILES,
@@ -185,37 +224,61 @@ class HybridResult:
     s_lo: np.ndarray
     s_hi: np.ndarray
     summary: Dict[str, np.ndarray] = field(default_factory=dict)
+    anchor_gap: float = 0.0                              # max |anchor - cal| at the target's final state
+    switch_final: Optional[np.ndarray] = None            # (S,) switch-corrected target finals, if any applied
+    switch_report: List[dict] = field(default_factory=list)   # one entry per detected gate family
 
     @property
     def gated(self):
         return not self.anchor_ks
 
     def save(self, path, keep_samples: bool = True):
+        import json
+
         extra = {f"summary_{k}": v.astype(np.float32) for k, v in self.summary.items()}
         if keep_samples:
             extra.update(cheap=self.cheap.astype(np.float32), cal=self.cal.astype(np.float32))
+        if self.switch_final is not None:
+            extra.update(switch_final=self.switch_final.astype(np.float32))
         np.savez_compressed(path, phases=np.array(self.phases), temps=self.temps,
                             baseline=self.baseline.astype(np.float32), stress=self.stress.astype(np.float32),
                             anchor_ks=np.array(self.anchor_ks, dtype=np.int32),
                             anchor_traces=np.array(self.anchor_traces, dtype=np.float32),
-                            s_lo=self.s_lo.astype(np.float32), s_hi=self.s_hi.astype(np.float32), **extra)
+                            s_lo=self.s_lo.astype(np.float32), s_hi=self.s_hi.astype(np.float32),
+                            anchor_gap=np.float32(self.anchor_gap),
+                            switch_report=np.array(json.dumps(self.switch_report)), **extra)
 
 
 def run_hybrid_uq(recipe: ReactionRecipe, library: ReactionLibrary, scores: PerturbedScores, target: str,
                   n_baselines: int = 5, anchor_reps: int = 2, events: Sequence[EventRecord] = (),
-                  quantiles: Sequence[float] = QUANTILES, gate_sd: float = GATE_SD) -> HybridResult:
+                  quantiles: Sequence[float] = QUANTILES, gate_sd: float = GATE_SD,
+                  switch_split: bool = True) -> HybridResult:
     """The whole hybrid pipeline for one condition, run serially.
 
     scores: PerturbedScores for this library (e.g. 500 samples). target: the phase the anchors are chosen on.
     events: baseline EventRecords already computed (more are run up to n_baselines).
+    switch_split: detect hard-gated reactions that branch the outcome and correct the target's per-sample
+    finals from a few extra real runs (rxn_ca.uq.switches; result.switch_final / switch_report).
     For large campaigns, run the pieces (run_baselines, run_anchor) in parallel and call cheap_ensemble,
     select_anchors, calibrate_traces and summarize on the collected outputs.
     """
+    from .switches import run_switch_split, warn_anchor_gap
+
     scores.check_library(library)
     evs = run_baselines(recipe, library, n_baselines, existing=events)
     mf, bl, stress, phases = cheap_ensemble(evs, scores, library)
-    ks = select_anchors(mf[:, -1, phases.index(target)], quantiles, gate_sd)
+    ti = phases.index(target)
+    ks = select_anchors(mf[:, -1, ti], quantiles, gate_sd)
     traces = [np.mean([run_anchor(recipe, library, scores, k, phases, rep) for rep in range(anchor_reps)], 0)
               for k in ks]
     cal, s_lo, s_hi = calibrate_traces(mf, bl, ks, traces)
-    return HybridResult(phases, evs[0].temps, mf, bl, cal, stress, ks, traces, s_lo, s_hi, summarize(cal))
+    gap = float(max((abs(t[-1, ti] - cal[k, -1, ti]) for k, t in zip(ks, traces)), default=0.0))
+    warn_anchor_gap(gap)
+    switch_final, report = (None, [])
+    if switch_split:
+        corrected, report = run_switch_split(recipe, library, scores, target, cal[:, -1, ti], phases,
+                                             anchor_reps=anchor_reps)
+        if any(r.get("applied") for r in report):
+            switch_final = corrected
+    return HybridResult(phases, evs[0].temps, mf, bl, cal, stress, ks, traces, s_lo, s_hi, summarize(cal),
+                        gap, switch_final, report)

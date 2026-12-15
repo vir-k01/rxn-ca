@@ -14,6 +14,11 @@ hybrid method does this instead:
 4. ``hybrid``: pick a few anchor samples at quantiles of the cheap ensemble, run them as real perturbed
    simulations, and use them to correct the width of the cheap ensemble (per phase, per sweep). Then smooth
    the ensemble statistics in time.
+5. ``switches``: hard-gated reactions that involve the target and that a minority of samples turn on branch
+   the outcome in a way the cheap estimator cannot follow (no baseline ever fired them). Detect them from the
+   scores, run a few extra anchors inside the switched-on group, and correct the target's per-sample finals
+   where the anchors prove it. The anchor gap (how far the calibrated prediction misses its own anchors)
+   is the runtime warning that the hybrid is unreliable for a condition.
 
 The calibration is per condition: it does not transfer between recipes, scorers or energy models.
 
@@ -40,10 +45,20 @@ from .reweight import (
     weight_matrices,
     weight_matrix,
 )
+from .switches import (
+    GateFamily,
+    apply_switch_correction,
+    detect_gate_families,
+    fit_switch_correction,
+    run_switch_split,
+    select_switch_anchors,
+    warn_anchor_gap,
+)
 from .hybrid import (
     HybridResult,
     calibrate_traces,
     cheap_ensemble,
+    gate_switches,
     observed_trace,
     run_anchor,
     run_baselines,
@@ -70,9 +85,17 @@ __all__ = [
     "solid_reactant_lists",
     "weight_matrices",
     "weight_matrix",
+    "GateFamily",
+    "apply_switch_correction",
+    "detect_gate_families",
+    "fit_switch_correction",
+    "run_switch_split",
+    "select_switch_anchors",
+    "warn_anchor_gap",
     "HybridResult",
     "calibrate_traces",
     "cheap_ensemble",
+    "gate_switches",
     "observed_trace",
     "run_anchor",
     "run_baselines",
