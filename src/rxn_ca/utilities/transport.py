@@ -211,7 +211,7 @@ class TransportDatabase:
     interpolation: how get_doc handles a temperature between (or outside) the computed ones.
         "nearest"    the doc at the nearest computed temperature (default).
         "arrhenius"  the nearest doc with each diagonal term of its self tensor replaced by an Arrhenius fit
-                     ln L_ii = a - b / T over all computed temperatures of that phase (positive values only; a
+                     ln L_ii = a + b / T over all computed temperatures of that phase (positive values only; a
                      species with fewer than 2 usable temperatures keeps the nearest value). The full and
                      distinct tensors are left as they are. Smooth in T and extrapolates below the lowest MD
                      temperature along the fitted activation energy instead of holding its value.
